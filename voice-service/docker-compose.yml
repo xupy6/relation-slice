@@ -1,0 +1,21 @@
+# 用法（低配 CPU 服务器，和主后端同机）：
+#   1) 模型权重放 ./models（MOSS-TTS-Nano-100M-ONNX 与
+#      MOSS-Audio-Tokenizer-Nano-ONNX 两个目录；不放则首次合成自动下载到该目录）
+#   2) docker compose up -d --build
+#   3) 主后端设置 VOICE_SERVICE_URL=http://127.0.0.1:9000
+# 端口只绑回环，不要暴露公网（服务本身无鉴权）。
+services:
+  voice-service:
+    build: .
+    ports:
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - ./models:/models
+      - ./data/voices:/data/voices
+    environment:
+      MOSS_TTS_MODEL_DIR: /models
+      VOICE_STORE_DIR: /data/voices
+      VOICE_CPU_THREADS: "2"
+    cpus: 2.0
+    mem_limit: 1536m
+    restart: unless-stopped

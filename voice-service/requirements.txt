@@ -1,0 +1,7 @@
+# voice-service 自身依赖。MOSS-TTS-Nano 官方仓库的依赖（onnxruntime、numpy、
+# sentencepiece、soundfile，以及官方清单里的 torch/torchaudio 等）按官方
+# requirements.txt 安装，见 README.md。不要装进主后端 backend/requirements.txt。
+fastapi
+uvicorn[standard]
+python-multipart
+pydantic

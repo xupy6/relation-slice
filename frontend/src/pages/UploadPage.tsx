@@ -41,7 +41,7 @@ const COPY = {
   title: '\u5173\u7cfb\u5207\u7247',
   intro:
     '\u5bfc\u5165\u804a\u5929\u8bb0\u5f55\uff0c\u8ba9 AI \u628a\u4e24\u4e2a\u4eba\u7684\u8bed\u6c14\u3001\u8282\u594f\u548c\u60c5\u7eea\u56de\u58f0\u5207\u6210\u4e00\u4efd\u6e05\u723d\u7684\u5173\u7cfb\u62a5\u544a\u3002',
-  fileHint: '.db .sqlite .json .csv .txt .png .jpg .webp',
+  fileHint: '.json .csv .txt .zip .html .mht .xlsx .png .jpg .webp',
   selectFiles: '\u9009\u62e9\u591a\u4e2a\u6587\u4ef6',
   analyze: '\u5f00\u59cb\u5206\u6790',
   retry: '\u91cd\u8bd5',
@@ -62,7 +62,7 @@ const COPY = {
   supportTitle: '\u652f\u6301\u683c\u5f0f',
   supportText: '\u6700\u7a33\u59a5\u7684\u662f JSON / CSV / TXT\uff1b\u622a\u56fe\u53ef\u5c1d\u8bd5 OCR \u89e3\u6790\u3002',
   dbTitle: '\u6570\u636e\u5e93\u6587\u4ef6',
-  dbText: '.db / .sqlite \u9700\u8981\u672c\u5730 WeChatMsg \u5bfc\u51fa\u914d\u7f6e\uff1b\u5931\u8d25\u65f6\u6539\u4f20\u5df2\u5bfc\u51fa\u6587\u4ef6\u3002',
+  dbText: '微信请先用 WeChatMsg/MemoTrace、WeFlow 在自己电脑导出 JSON/CSV/TXT/HTML 再上传，不要上传加密数据库和密钥。',
   statusTitle: '\u5f53\u524d\u4efb\u52a1',
   selectedFile: '\u5df2\u9009\u6587\u4ef6',
   fileCount: '\u6587\u4ef6\u6570',
@@ -101,7 +101,7 @@ const exportSteps = [
   '\u6253\u5f00 WeChatMsg \u5b98\u65b9 GitHub\uff0c\u6309 README \u6216\u6587\u6863\u5b89\u88c5\u5e76\u542f\u52a8\u5de5\u5177\u3002',
   '\u6309\u5de5\u5177\u63d0\u793a\u9009\u62e9\u9700\u8981\u5bfc\u51fa\u7684\u5fae\u4fe1\u8d26\u53f7\u3001\u597d\u53cb\u6216\u7fa4\u804a\u3002',
   '\u5728\u5bfc\u51fa\u529f\u80fd\u91cc\u9009\u62e9 JSON\u3001CSV \u6216 TXT \u683c\u5f0f\uff1b\u8fd9\u4e09\u79cd\u683c\u5f0f\u53ef\u4ee5\u76f4\u63a5\u4e0a\u4f20\u5230\u5173\u7cfb\u5207\u7247\u3002',
-  '\u5982\u679c\u4f60\u53ea\u62ff\u5230 .db \u6216 .sqlite \u6587\u4ef6\uff0c\u4e5f\u53ef\u4ee5\u5c1d\u8bd5\u4e0a\u4f20\uff1b\u4f46\u540e\u7aef\u9700\u8981\u914d\u597d WeChatMsg CLI\u3002',
+  '微信/QQ/WhatsApp 导出教程见赛博克隆页；导出文件可直接在这里上传分析。',
 ]
 
 const wechatMsgUrl = 'https://github.com/LC044/WeChatMsg'
@@ -209,7 +209,7 @@ function UploadPage({
                     className="sr-only"
                     type="file"
                     multiple
-                    accept=".db,.sqlite,.sqlite3,.json,.csv,.txt,.png,.jpg,.jpeg,.webp,.bmp"
+                    accept=".json,.jsonl,.csv,.txt,.zip,.html,.htm,.mht,.xlsx,.png,.jpg,.jpeg,.webp,.bmp"
                     disabled={isWorking}
                     onChange={handleInputChange}
                   />

@@ -17,8 +17,16 @@ export type ApiFailure = {
 
 export type ApiResponse<T> = ApiSuccess<T> | ApiFailure
 
+export type UploadSummary = {
+  total: number
+  participants: { name: string; count: number }[]
+  time_range: { start: string; end: string } | null
+  platform_guess: string
+}
+
 export type UploadResponse = {
   chat_messages: ChatMessage[]
+  summary?: UploadSummary
 }
 
 export type LanguagePersonReport = {
@@ -100,6 +108,7 @@ export type CloneProfile = {
   emotional_tone?: string
   reply_rules?: string[]
   memory_snippets?: CloneMemorySnippet[]
+  voice_id?: string
 }
 
 export type CloneMemorySnippet = {
@@ -130,6 +139,7 @@ export type CloneHistoryItem = {
   createdAt: string
   profile: CloneProfile
   messages: CloneMessage[]
+  voiceId?: string
 }
 
 export type AnalysisHistoryItem = {
@@ -146,8 +156,18 @@ export type UserAccount = {
 }
 
 export type VoiceSynthesisResponse = {
-  status: 'reserved' | 'ready'
+  status: 'reserved' | 'ready' | 'pending_service'
   provider: string
   audio_url?: string | null
+  voice_id?: string
   message: string
 }
+
+export type VoiceProfileResponse = {
+  voice_id: string
+  status: 'ready' | 'pending_service'
+  provider: string
+  message: string
+}
+
+export type ChatPlatform = 'wechat' | 'qq' | 'whatsapp' | 'generic'

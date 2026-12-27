@@ -33,3 +33,10 @@ logs/
 Thumbs.db
 .vscode/
 .idea/
+
+# Voice cloning data and model weights (never commit recordings or weights)
+backend/data/
+data/voices/
+voice-service/data/
+voice-service/models/
+pretrained_models/

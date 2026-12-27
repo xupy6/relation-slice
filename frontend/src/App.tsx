@@ -1,7 +1,16 @@
 import { type FormEvent, useEffect, useRef, useState } from 'react'
 import { Gift, LogOut, MessageCircle, MoreHorizontal, Pause, Play, SkipBack, SkipForward, X } from 'lucide-react'
 
-import { analyzeChat, chatWithClone, distillClone, getApiErrorMessage, synthesizeCloneVoice, uploadChatFiles } from './api'
+import {
+  analyzeChat,
+  chatWithClone,
+  createVoiceProfile,
+  deleteVoiceProfile,
+  distillClone,
+  getApiErrorMessage,
+  synthesizeCloneVoice,
+  uploadChatFiles,
+} from './api'
 import ClonePage from './pages/ClonePage'
 import ResultPage from './pages/ResultPage'
 import UploadPage from './pages/UploadPage'
@@ -26,6 +35,7 @@ import type {
   CloneStatus,
   FinalReport,
   HeatmapCell,
+  UploadSummary,
   UserAccount,
   WorkStatus,
 } from './types'
@@ -115,6 +125,11 @@ function App() {
   const [cloneStatus, setCloneStatus] = useState<CloneStatus>('idle')
   const [cloneError, setCloneError] = useState<string | null>(null)
   const [cloneVoiceEnabled, setCloneVoiceEnabled] = useState(false)
+  const [cloneSummary, setCloneSummary] = useState<UploadSummary | null>(null)
+  const [pendingCloneMessages, setPendingCloneMessages] = useState<ChatMessage[]>([])
+  const [cloneVoiceId, setCloneVoiceId] = useState<string | null>(null)
+  const [voiceStatus, setVoiceStatus] = useState<string | null>(null)
+  const voiceAudioRef = useRef<HTMLAudioElement | null>(null)
   const [cloneRagEnabled, setCloneRagEnabled] = useState(false)
   const [isMusicPlaying, setIsMusicPlaying] = useState(false)
   const [musicTrackIndex, setMusicTrackIndex] = useState(0)
@@ -133,6 +148,10 @@ function App() {
     setCloneProfile(null)
     setCloneMessages([])
     setActiveCloneHistoryId(null)
+    setCloneSummary(null)
+    setPendingCloneMessages([])
+    setCloneVoiceId(null)
+    setVoiceStatus(null)
     setMessageCount(0)
     setFiles([])
     setView('upload')
@@ -219,6 +238,8 @@ function App() {
     setActiveCloneHistoryId(null)
     setCloneStatus('idle')
     setCloneError(null)
+    setCloneSummary(null)
+    setPendingCloneMessages([])
     setUploadProgress(0)
     setAnalysisVisualProgress(0)
     setMessageCount(0)
@@ -234,6 +255,8 @@ function App() {
     setCloneProfile(null)
     setCloneMessages([])
     setActiveCloneHistoryId(null)
+    setCloneSummary(null)
+    setPendingCloneMessages([])
     setStatus('idle')
     setCloneStatus('idle')
   }
@@ -317,24 +340,34 @@ function App() {
 
     try {
       setCloneError(null)
-      setCloneStatus('uploading')
-      setUploadProgress(0)
-      setMessageCount(0)
-
-      const upload = await uploadChatFiles(files, setUploadProgress)
-      setMessageCount(upload.chat_messages.length)
+      // 第一步：先解析并预览（消息数/参与者/时间范围），确认后再蒸馏
+      let messages = pendingCloneMessages
+      if (!messages.length) {
+        setCloneStatus('uploading')
+        setUploadProgress(0)
+        setMessageCount(0)
+        const upload = await uploadChatFiles(files, setUploadProgress)
+        messages = upload.chat_messages
+        setPendingCloneMessages(messages)
+        setCloneSummary(upload.summary ?? null)
+        setMessageCount(messages.length)
+        setCloneStatus('idle')
+        setUploadProgress(100)
+        return
+      }
 
       setCloneStatus('distilling')
-      const profile = await distillClone(upload.chat_messages)
+      const profile = await distillClone(messages)
       const item: CloneHistoryItem = {
         id: `${Date.now()}-${files.map((item) => item.name).join('-')}`,
         fileName: files.length === 1 ? files[0].name : `${files.length} files`,
-        messageCount: upload.chat_messages.length,
+        messageCount: messages.length,
         createdAt: new Date().toISOString(),
-        profile,
+        profile: cloneVoiceId ? { ...profile, voice_id: cloneVoiceId } : profile,
         messages: [],
+        voiceId: cloneVoiceId ?? undefined,
       }
-      setCloneProfile(profile)
+      setCloneProfile(item.profile)
       setCloneMessages([])
       setActiveCloneHistoryId(item.id)
       setCloneHistory((current) => [item, ...current].slice(0, 20))
@@ -345,6 +378,74 @@ function App() {
       setCloneError(getApiErrorMessage(nextError))
       setCloneStatus('error')
     }
+  }
+
+  async function handleCreateVoice(audio: File, transcript: string, consent: boolean) {
+    if (!requireCurrentUser(setCloneError)) {
+      return
+    }
+    try {
+      setVoiceStatus('正在创建音色档案...')
+      const result = await createVoiceProfile(audio, transcript, consent)
+      setCloneVoiceId(result.voice_id)
+      setCloneVoiceEnabled(true)
+      setVoiceStatus(result.message)
+      if (activeCloneHistoryId) {
+        setCloneHistory((current) =>
+          current.map((item) =>
+            item.id === activeCloneHistoryId
+              ? { ...item, voiceId: result.voice_id, profile: { ...item.profile, voice_id: result.voice_id } }
+              : item,
+          ),
+        )
+      }
+      if (cloneProfile) {
+        setCloneProfile({ ...cloneProfile, voice_id: result.voice_id })
+      }
+    } catch (nextError) {
+      setVoiceStatus(getApiErrorMessage(nextError))
+    }
+  }
+
+  async function handleDeleteVoice() {
+    if (!cloneVoiceId) {
+      return
+    }
+    try {
+      await deleteVoiceProfile(cloneVoiceId)
+    } catch {
+      // 服务端删除失败也先清本地状态，避免界面卡住
+    }
+    setCloneVoiceId(null)
+    setVoiceStatus('音色档案已删除。')
+  }
+
+  function stopCloneVoice() {
+    if (voiceAudioRef.current) {
+      voiceAudioRef.current.pause()
+      voiceAudioRef.current = null
+    }
+    if ('speechSynthesis' in window) {
+      window.speechSynthesis.cancel()
+    }
+  }
+
+  async function playCloneVoice(text: string) {
+    stopCloneVoice()
+    try {
+      const blob = cloneProfile ? await synthesizeCloneVoice(cloneProfile, text, cloneVoiceId ?? undefined) : null
+      if (blob) {
+        const url = URL.createObjectURL(blob)
+        const audio = new Audio(url)
+        voiceAudioRef.current = audio
+        audio.onended = () => URL.revokeObjectURL(url)
+        await audio.play()
+        return
+      }
+    } catch {
+      // 克隆语音失败时回退浏览器朗读
+    }
+    speakText(text)
   }
 
   async function handleToggleMusic() {
@@ -395,7 +496,7 @@ function App() {
     setMusicTrackIndex((current) => (current + 1) % MUSIC_TRACKS.length)
   }
 
-  async function handleCloneSend(message: string) {
+  async function handleCloneSend(message: string, options?: { speak?: boolean }) {
     if (!cloneProfile || cloneStatus === 'chatting') {
       return
     }
@@ -417,9 +518,8 @@ function App() {
           item.id === activeCloneHistoryId ? { ...item, messages: completedConversation, profile: cloneProfile } : item,
         ),
       )
-      if (cloneVoiceEnabled) {
-        void synthesizeCloneVoice(cloneProfile, response.reply).catch(() => null)
-        speakText(response.reply)
+      if (cloneVoiceEnabled || options?.speak) {
+        await playCloneVoice(response.reply)
       }
       setCloneStatus('idle')
     } catch (nextError) {
@@ -429,6 +529,7 @@ function App() {
   }
 
   function handleSelectCloneHistory(item: CloneHistoryItem) {
+    setCloneVoiceId(item.voiceId ?? item.profile.voice_id ?? null)
     setCloneProfile(item.profile)
     setCloneMessages(item.messages)
     setActiveCloneHistoryId(item.id)
@@ -673,6 +774,13 @@ function App() {
             onSelectHistory={handleSelectCloneHistory}
             onToggleVoice={() => setCloneVoiceEnabled((current) => !current)}
             onToggleRag={() => setCloneRagEnabled((current) => !current)}
+            summary={cloneSummary}
+            voiceId={cloneVoiceId}
+            voiceStatus={voiceStatus}
+            onCreateVoice={handleCreateVoice}
+            onDeleteVoice={handleDeleteVoice}
+            onPlayMessage={(text) => void playCloneVoice(text)}
+            onStopVoice={stopCloneVoice}
           />
         ) : (
           <ResultPage report={report} onReset={handleReset} />

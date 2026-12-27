@@ -124,7 +124,7 @@ class AnalysisGraphTest(unittest.TestCase):
 
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["code"], 400)
-        self.assertIn("chat_messages cannot be empty", response.json()["message"])
+        self.assertIn("chat_messages 不能为空", response.json()["message"])
 
     def test_analyze_endpoint_rate_limit(self):
         client = TestClient(app)

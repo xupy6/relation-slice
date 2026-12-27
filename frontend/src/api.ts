@@ -7,6 +7,7 @@ import type {
   CloneProfile,
   FinalReport,
   UploadResponse,
+  VoiceProfileResponse,
   VoiceSynthesisResponse,
 } from './types'
 
@@ -76,14 +77,45 @@ export async function chatWithClone(profile: CloneProfile, message: string, conv
   return unwrap(response.data)
 }
 
-export async function synthesizeCloneVoice(profile: CloneProfile, text: string) {
-  const response = await api.post<ApiResponse<VoiceSynthesisResponse>>('/api/clone/voice', {
-    profile,
-    text,
+export async function createVoiceProfile(audio: File, transcript: string, consent: boolean) {
+  const form = new FormData()
+  form.append('audio', audio)
+  form.append('transcript', transcript)
+  form.append('consent', consent ? 'true' : 'false')
+
+  const response = await api.post<ApiResponse<VoiceProfileResponse>>('/api/clone/voice/profile', form, {
+    headers: { 'Content-Type': 'multipart/form-data' },
   })
 
   return unwrap(response.data)
 }
+
+export async function deleteVoiceProfile(voiceId: string) {
+  const response = await api.delete<ApiResponse<{ voice_id: string; deleted: boolean }>>(
+    `/api/clone/voice/profile/${encodeURIComponent(voiceId)}`,
+  )
+  return unwrap(response.data)
+}
+
+/** 返回克隆语音的音频 Blob；服务未部署/无音色时返回 null，前端回退浏览器朗读。 */
+export async function synthesizeCloneVoice(
+  profile: CloneProfile,
+  text: string,
+  voiceId?: string,
+): Promise<Blob | null> {
+  const response = await api.post(
+    '/api/clone/voice',
+    { profile, text, voice_id: voiceId },
+    { responseType: 'blob' },
+  )
+  const contentType = String(response.headers['content-type'] ?? '')
+  if (contentType.includes('audio')) {
+    return response.data as Blob
+  }
+  return null
+}
+
+export type { VoiceSynthesisResponse }
 
 export function getApiErrorMessage(error: unknown) {
   if (axios.isAxiosError(error)) {
@@ -103,6 +135,9 @@ function unwrap<T>(payload: ApiResponse<T>) {
 
 function getAxiosErrorMessage(error: AxiosError<ApiResponse<unknown>>) {
   const payload = error.response?.data
+  if (payload instanceof Blob) {
+    return '请求失败，请稍后再试。'
+  }
   if (payload && 'message' in payload) {
     return payload.message
   }
