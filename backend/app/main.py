@@ -8,16 +8,21 @@ from uuid import uuid4
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
-from app.agents.clone import chat_with_clone, distill_clone
+from app import auth, stickers
+from app.agents.clone import chat_with_clone, distill_clone, distill_from_description
+from app.agents.ocr_chat import structure_ocr_messages
+from app.auth import AuthError
+from app.stickers import StickerError
 from app.graph import run_analysis
 from app.logging_config import setup_logging
-from app.parser import ChatMessage, ChatParseError, dedupe_and_sort, parse_upload, summarize_messages
+from app.parser import ChatMessage, ChatParseError, dedupe_and_sort, ocr_image_text, parse_upload, summarize_messages
 from app.rate_limit import RateLimitExceeded, check_api_rate_limit
 from app.responses import api_error, api_success
 
@@ -69,6 +74,17 @@ class CloneChatRequest(BaseModel):
     message: str
     conversation: list[dict[str, str]] = Field(default_factory=list)
     use_rag: bool = False
+    user_sticker: str = ""
+
+
+class AuthRequest(BaseModel):
+    username: str
+    password: str
+
+
+class CloneDescribeRequest(BaseModel):
+    description: str
+    clone_name: str = ""
 
 
 class VoiceSynthesisRequest(BaseModel):
@@ -103,6 +119,156 @@ async def log_requests(request: Request, call_next):
     elapsed_ms = (time.perf_counter() - started_at) * 1000
     logger.info("%s %s -> %s %.2fms", request.method, request.url.path, response.status_code, elapsed_ms)
     return response
+
+
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+
+@app.on_event("startup")
+async def _init_auth() -> None:
+    auth.init_db()
+
+
+async def current_user(authorization: str | None = Header(default=None)) -> str:
+    """从 Authorization: Bearer <token> 解析当前用户。"""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="请先登录")
+    username = auth.verify_token(authorization.split(" ", 1)[1].strip())
+    if not username:
+        raise HTTPException(status_code=401, detail="登录状态已失效，请重新登录")
+    return username
+
+
+@app.post("/api/auth/register", dependencies=[Depends(check_api_rate_limit)])
+async def register(payload: AuthRequest) -> dict[str, object]:
+    try:
+        return api_success(auth.register(payload.username, payload.password))
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@app.post("/api/auth/login", dependencies=[Depends(check_api_rate_limit)])
+async def login(payload: AuthRequest) -> dict[str, object]:
+    try:
+        return api_success(auth.login(payload.username, payload.password))
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@app.get("/api/auth/me")
+async def me(user: str = Depends(current_user)) -> dict[str, object]:
+    return api_success({"username": user})
+
+
+@app.get("/api/auth/stats")
+async def auth_stats() -> dict[str, object]:
+    # 注册不设每日名额限制
+    return api_success({"used": auth.today_count(), "limit": None, "remaining": None})
+
+
+MUSIC_API_URL = os.getenv("MUSIC_API_URL", "https://api.injahow.cn/meting/?type=playlist&id=3778678")
+_music_cache: dict[str, object] = {"at": 0.0, "tracks": []}
+MUSIC_CACHE_TTL = 600
+
+
+def _fetch_music_api() -> list[dict[str, str]]:
+    import urllib.request
+
+    request_ = urllib.request.Request(MUSIC_API_URL, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(request_, timeout=8) as response:
+        payload = json.loads(response.read().decode("utf-8", "ignore"))
+    tracks: list[dict[str, str]] = []
+    for item in payload if isinstance(payload, list) else []:
+        if not isinstance(item, dict):
+            continue
+        src = str(item.get("url") or "")
+        if not src:
+            continue
+        name = str(item.get("name") or "").strip()
+        artist = str(item.get("artist") or "").strip()
+        title = f"{name} - {artist}" if name and artist else (name or artist or "Unknown")
+        tracks.append({"title": title, "src": src, "artist": artist, "pic": str(item.get("pic") or "")})
+    return tracks
+
+
+@app.get("/api/stickers/builtin")
+async def list_builtin_stickers() -> dict[str, object]:
+    return api_success({"stickers": stickers.builtin_stickers()})
+
+
+@app.get("/api/stickers/builtin/{code}.png")
+async def builtin_sticker_file(code: str):
+    path = stickers.builtin_file(code)
+    if path:
+        return FileResponse(path)
+    data = stickers.builtin_bytes(code)
+    if data:
+        return Response(content=data, media_type="image/png")
+    raise HTTPException(status_code=404, detail="表情不存在")
+
+
+@app.get("/api/stickers")
+async def list_stickers(user: str = Depends(current_user)) -> dict[str, object]:
+    return api_success({"stickers": stickers.list_stickers(user), "quota": stickers.stats(user)})
+
+
+@app.post("/api/stickers")
+async def upload_sticker(file: UploadFile = File(...), user: str = Depends(current_user)) -> dict[str, object]:
+    data = await file.read()
+    await file.close()
+    try:
+        item = stickers.add_sticker(user, file.filename or "sticker.png", data)
+    except StickerError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return api_success({"sticker": item, "quota": stickers.stats(user)})
+
+
+@app.delete("/api/stickers/{sticker_id}")
+async def delete_sticker(sticker_id: str, user: str = Depends(current_user)) -> dict[str, object]:
+    try:
+        stickers.delete_sticker(user, sticker_id)
+    except StickerError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return api_success({"quota": stickers.stats(user)})
+
+
+@app.get("/api/stickers/{sticker_id}/raw")
+async def sticker_raw(sticker_id: str) -> FileResponse:
+    path = stickers.sticker_path(sticker_id)
+    if not path or not path.exists():
+        raise HTTPException(status_code=404, detail="表情包不存在")
+    return FileResponse(path)
+
+
+@app.get("/api/music/tracks")
+async def music_tracks() -> dict[str, object]:
+    """歌单来自开源 Meting API，失败时回退到 MUSIC_TRACKS 配置。"""
+    now = time.time()
+    cached = _music_cache.get("tracks") or []
+    if cached and now - float(_music_cache.get("at") or 0) < MUSIC_CACHE_TTL:
+        return api_success({"tracks": cached, "source": "cache"})
+    try:
+        tracks = await run_in_threadpool(_fetch_music_api)
+        if tracks:
+            _music_cache["tracks"] = tracks
+            _music_cache["at"] = now
+            return api_success({"tracks": tracks, "source": "meting"})
+    except Exception:
+        logger.warning("Meting music API unavailable, falling back to MUSIC_TRACKS", exc_info=True)
+    raw = os.getenv("MUSIC_TRACKS", "").strip()
+    fallback: list[dict[str, str]] = []
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                fallback = [
+                    {"title": str(item.get("title", "")), "src": str(item.get("src", ""))}
+                    for item in parsed
+                    if isinstance(item, dict) and item.get("src")
+                ]
+        except json.JSONDecodeError:
+            logger.warning("MUSIC_TRACKS is not valid JSON, ignored")
+    return api_success({"tracks": fallback, "source": "config"})
 
 
 @app.get("/health")
@@ -153,7 +319,11 @@ async def _save_and_parse_upload(file: UploadFile) -> list[ChatMessage]:
                         detail=f"文件超过大小上限（{max_bytes // (1024 * 1024)}MB），请拆分或只导出需要的会话。",
                     )
                 handle.write(chunk)
-        return parse_upload(str(saved_path))
+        if original_suffix in IMAGE_SUFFIXES:
+            raw_text = await run_in_threadpool(ocr_image_text, saved_path)
+            title_hint = Path(file.filename or "").stem
+            return await run_in_threadpool(structure_ocr_messages, raw_text, title_hint)
+        return await run_in_threadpool(parse_upload, str(saved_path))
     except ChatParseError as exc:
         logger.warning("Chat file parsing failed: %s", exc)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -195,16 +365,41 @@ async def distill_cyber_clone(request: CloneDistillRequest) -> dict[str, object]
     return api_success(profile)
 
 
+@app.post("/api/clone/describe", dependencies=[Depends(check_api_rate_limit)])
+async def describe_cyber_clone(request: CloneDescribeRequest) -> dict[str, object]:
+    """不需要聊天记录：根据用户的语言描述直接生成克隆档案。"""
+    description = request.description.strip()
+    if len(description) < 5:
+        raise HTTPException(status_code=400, detail="描述太短了，多写几句 Ta 的样子吧")
+    if len(description) > 4000:
+        raise HTTPException(status_code=400, detail="描述太长了，精简到 4000 字以内")
+    try:
+        profile = await run_in_threadpool(distill_from_description, description, request.clone_name)
+    except Exception as exc:
+        logger.exception("Clone description distillation failed")
+        raise HTTPException(status_code=500, detail=f"克隆蒸馏失败：{exc}") from exc
+    return api_success(profile)
+
+
 @app.post("/api/clone/chat", dependencies=[Depends(check_api_rate_limit)])
 async def chat_cyber_clone(request: CloneChatRequest) -> dict[str, object]:
     if not request.message.strip():
         raise HTTPException(status_code=400, detail="message 不能为空")
     try:
-        reply = chat_with_clone(request.profile, request.conversation, request.message.strip(), request.use_rag)
+        result = await run_in_threadpool(
+            chat_with_clone,
+            request.profile,
+            request.conversation,
+            request.message.strip(),
+            request.use_rag,
+            stickers.builtin_names(),
+            request.user_sticker,
+        )
     except Exception as exc:
         logger.exception("Clone chat failed")
         raise HTTPException(status_code=500, detail=f"克隆对话失败：{exc}") from exc
-    return api_success({"reply": reply})
+    sticker_url = stickers.builtin_url(result.get("sticker", "")) if result.get("sticker") else ""
+    return api_success({"reply": result.get("reply", ""), "sticker": sticker_url})
 
 
 # ---------------------------------------------------------------- 声音克隆

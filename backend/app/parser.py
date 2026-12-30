@@ -616,6 +616,85 @@ def _parse_text_lines(lines: list[str]) -> list[ChatMessage]:
     return _normalize_records(records)
 
 
+def ocr_image_text(path: Path) -> str:
+    """对聊天截图做 OCR，并按左右气泡位置标注说话人（我 / TA）。"""
+    import pytesseract
+    from PIL import Image, ImageOps
+
+    try:
+        image = Image.open(path)
+    except Exception as exc:
+        raise ChatParseError(f"无法读取图片: {exc}") from exc
+
+    image = image.convert("L")
+    width, height = image.size
+    if width < 900:
+        scale = 900 / max(1, width)
+        image = image.resize((int(width * scale), int(height * scale)), Image.LANCZOS)
+        width, height = image.size
+    image = ImageOps.autocontrast(image)
+
+    config = os.getenv("OCR_TESSERACT_CONFIG", "--psm 6")
+    lang = os.getenv("OCR_LANG", "chi_sim+eng")
+
+    try:
+        data = pytesseract.image_to_data(
+            image, lang=lang, config=config, output_type=pytesseract.Output.DICT
+        )
+    except Exception as exc:
+        raise ChatParseError(f"截图 OCR 失败: {exc}") from exc
+
+    grouped: dict[tuple[int, int, int], dict[str, Any]] = {}
+    for index, raw_text in enumerate(data.get("text", [])):
+        text = (raw_text or "").strip()
+        if not text:
+            continue
+        key = (
+            int(data["block_num"][index]),
+            int(data["par_num"][index]),
+            int(data["line_num"][index]),
+        )
+        entry = grouped.setdefault(
+            key, {"words": [], "left": 10**9, "right": 0, "top": 10**9, "bottom": 0}
+        )
+        entry["words"].append(text)
+        left = int(data["left"][index])
+        entry["left"] = min(entry["left"], left)
+        entry["right"] = max(entry["right"], left + int(data["width"][index]))
+        entry["top"] = min(entry["top"], int(data["top"][index]))
+        entry["bottom"] = max(entry["bottom"], int(data["top"][index]) + int(data["height"][index]))
+
+    if not grouped:
+        raise ChatParseError("截图里没有识别到可读文字，换一张清晰一点的截图试试。")
+
+    lines = sorted(grouped.values(), key=lambda item: (item["top"], item["left"]))
+    rendered: list[str] = []
+    previous_sender = ""
+    previous_bottom = -10**9
+    for item in lines:
+        content = " ".join(item["words"]).strip()
+        if not content:
+            continue
+
+        center = (item["left"] + item["right"]) / 2 / max(1, width)
+
+        # 顶部居中那一行通常是聊天标题/状态栏，直接丢掉
+        if item["top"] < height * 0.12 and 0.3 <= center <= 0.7:
+            continue
+
+        sender = "我" if center >= 0.58 else "TA"
+        same_bubble = (
+            sender == previous_sender and rendered and (item["top"] - previous_bottom) < 30
+        )
+        if same_bubble:
+            rendered[-1] = rendered[-1] + content
+        else:
+            rendered.append(f"{sender}: {content}")
+            previous_sender = sender
+        previous_bottom = item["bottom"]
+
+    return "\n".join(rendered)
+
 def _parse_image_ocr(path: Path) -> list[ChatMessage]:
     try:
         import pytesseract

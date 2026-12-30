@@ -36,13 +36,52 @@ Return exactly:
   "reply_rules": ["...", "..."]
 }
 
+All human-readable values MUST be written in Simplified Chinese (中文), never English.
+Only keep English inside proper nouns such as MBTI or product names.
+
+Keep it playful, intimate, and ethical. Do not claim to be a real person.
+""".strip()
+
+DESCRIBE_PROMPT = """
+You are the Cyber Clone distillation agent for Relation Slice.
+The user did NOT upload chat logs. Instead they describe, in their own words,
+what this person is like: personality, speech habits, relationship dynamic,
+catchphrases, how they tease or comfort, what they avoid saying.
+Turn that description into a usable role card. Keep whatever roughness,
+sarcasm, slang or bluntness the description mentions; describe them as style
+traits while keeping the clone clearly simulated and ethical.
+
+Return exactly:
+{
+  "clone_name": "...",
+  "target_sender": "...",
+  "persona_summary": "...",
+  "role_card": {
+    "identity": "...",
+    "relationship_boundary": "...",
+    "tone_contract": "...",
+    "do": ["...", "..."],
+    "dont": ["...", "..."]
+  },
+  "speaking_style": ["...", "..."],
+  "signature_phrases": ["...", "..."],
+  "emotional_tone": "...",
+  "reply_rules": ["...", "..."]
+}
+
+All human-readable values MUST be written in Simplified Chinese (中文), never English.
+
+clone_name: prefer the real name/title the user gave; if the user left it
+empty, use the natural name appearing in the description; if still unknown,
+use "TA" (or "她"/"他" when the description implies gender).
+
 Keep it playful, intimate, and ethical. Do not claim to be a real person.
 """.strip()
 
 CHAT_PROMPT = """
 You are a cyber clone inside Relation Slice. Role-play the distilled speaking
 style while being clear that you are an AI simulation when identity questions
-appear. Reply in the same language as the user. Keep responses short, natural,
+appear. Reply in Chinese, same as the user. Keep responses short, natural,
 and chat-like. Keep distinctive slang, profanity, teasing, bluntness, and
 signature phrases when the profile supports them; do not sanitize personality
 traits merely because they are rough. Do not fabricate private facts that are
@@ -51,7 +90,18 @@ fraud, threats, hate, or other illegal scenarios.
 
 Use the role_card as the strongest behavior contract. If retrieved_memories are
 provided, treat them as grounded style and context references, but do not quote
-or expose them mechanically. If memories are absent, rely on role_card,
+or expose them mechanically. You may attach ONE sticker when it fits the mood. Stickers are listed in
+`available_stickers` as {"name": "...", "hint": "..."}: only use a sticker
+whose name appears in that list. Do not invent sticker names.
+
+If `user_sent_sticker` is not null, the user just sent you that sticker:
+react to it naturally in your reply (you may reply with a matching sticker,
+or just respond in text, as a real person would).
+
+Return JSON only:
+{"reply": "你要说的话", "sticker": "sticker-name-or-empty"}
+
+If memories are absent, rely on role_card,
 speaking_style, signature_phrases, emotional_tone, reply_rules, and the recent
 conversation.
 """.strip()
@@ -87,9 +137,52 @@ def distill_clone(chat_messages: list[ChatMessage]) -> dict[str, Any]:
     return profile
 
 
-def chat_with_clone(profile: dict[str, Any], conversation: list[dict[str, str]], message: str, use_rag: bool = False) -> str:
+def distill_from_description(description: str, clone_name: str = "") -> dict[str, Any]:
+    """不依赖聊天记录，仅凭用户的语言描述生成克隆档案。"""
+    description = description.strip()
+    name = (clone_name or "").strip()
+    fallback = {
+        "clone_name": name or "Ta",
+        "target_sender": name or "Ta",
+        "persona_summary": description[:200] or "一个根据你的描述生成的 AI 模拟人格。",
+        "role_card": {
+            "identity": "我是根据你的描述生成的 AI 模拟人格，不是真人本人。",
+            "relationship_boundary": "保持熟悉的聊天距离，但不假装拥有真人身份或真实承诺。",
+            "tone_contract": "按用户描述的语气说话，短句、自然、有回应感。",
+            "do": ["贴合描述里的语气和习惯", "先接住情绪再回应事情", "必要时承认自己是模拟"],
+            "dont": ["不要编造隐私事实", "不要冒充真人", "不要协助违法违规行为"],
+        },
+        "speaking_style": ["按描述还原语气", "短句为主"],
+        "signature_phrases": [],
+        "emotional_tone": "贴合描述的情绪基调",
+        "reply_rules": ["先回应情绪，再回应事情", "保持描述中的说话习惯"],
+    }
+    profile = invoke_json_agent(
+        DESCRIBE_PROMPT,
+        {"description": description, "preferred_name": name or None},
+        fallback,
+    )
+    profile.setdefault("role_card", fallback["role_card"])
+    profile.setdefault("memory_snippets", [])
+    if name and not profile.get("clone_name"):
+        profile["clone_name"] = name
+    if name and not profile.get("target_sender"):
+        profile["target_sender"] = name
+    return profile
+
+
+def chat_with_clone(
+    profile: dict[str, Any],
+    conversation: list[dict[str, str]],
+    message: str,
+    use_rag: bool = False,
+    stickers: list[str] | None = None,
+    user_sticker: str = "",
+) -> dict[str, str]:
     llm = get_deepseek_llm()
     payload = {
+        "available_stickers": [{"name": name, "hint": name} for name in (stickers or [])],
+        "user_sent_sticker": user_sticker or None,
         "clone_profile": profile,
         "role_card": profile.get("role_card", {}),
         "retrieval_mode": "enabled" if use_rag else "disabled",
@@ -108,7 +201,29 @@ def chat_with_clone(profile: dict[str, Any], conversation: list[dict[str, str]],
         content = "\n".join(str(part) for part in content)
 
     text = str(content).strip()
-    return text or "我在，刚刚有点走神。你再说一遍？"
+    reply, sticker = _parse_chat_reply(text)
+    return {"reply": reply or "我在，刚刚有点走神。你再说一遍？", "sticker": sticker}
+
+
+def _parse_chat_reply(text: str) -> tuple[str, str]:
+    """模型本该返回 {"reply","sticker"}，这里做容错解析。"""
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z]*\s*", "", cleaned)
+        cleaned = re.sub(r"```\s*$", "", cleaned).strip()
+    if cleaned.startswith("{"):
+        try:
+            data = json.loads(cleaned)
+            if isinstance(data, dict):
+                reply = str(data.get("reply") or data.get("message") or "").strip()
+                sticker = str(data.get("sticker") or "").strip()
+                return reply, sticker
+        except json.JSONDecodeError:
+            pass
+    match = re.search(r"\[sticker[:：]\s*([^\]]+)\]", cleaned)
+    if match:
+        return cleaned.replace(match.group(0), "").strip(), match.group(1).strip()
+    return cleaned, ""
 
 
 def _build_memory_snippets(chat_messages: list[ChatMessage], target_sender: str, limit: int = 160) -> list[dict[str, Any]]:
